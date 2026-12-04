@@ -15,6 +15,91 @@ sys.modules[spec.name] = module
 spec.loader.exec_module(module)
 
 
+@pytest.fixture
+def discovery(tmp_path):
+    root = tmp_path / "input"
+    session = root / "999999" / "actual" / "leaf"
+    session.mkdir(parents=True)
+    for name in ("mother1.mp4", "children1.mp4"):
+        (session / name).write_bytes(b"synthetic")
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"field_sessions": {"999999": ["actual/leaf"], "999998": []}}))
+    output = tmp_path / "output"
+    args = ["--participant", "999999", "--source-root", str(root),
+            "--config", str(config), "--output-root", str(output)]
+    return root, session, output, args
+
+
+@pytest.mark.parametrize("kind", ["junction", "symlink"])
+@pytest.mark.parametrize("location", ["participant", "session", "game", "input"])
+def test_linked_components(discovery, kind, location):
+    root, session, output, args = discovery
+    job, = module.find_jobs(root, "999999", "actual/leaf")[0]
+    final = module.target_folder(output, job)
+    alias = {"participant": final.parent.parent, "session": final.parent,
+             "game": final, "input": session.parent.parent / "alias"}[location]
+    alias.parent.mkdir(parents=True, exist_ok=True)
+    sink = root / "sink"
+    sink.mkdir()
+    target = session.parent if location == "input" else sink
+    if kind == "junction":
+        if sys.platform != "win32":
+            pytest.skip("requires Windows junctions")
+        import _winapi
+        _winapi.CreateJunction(str(target), str(alias))
+    else:
+        try:
+            alias.symlink_to(target, target_is_directory=True)
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314:
+                pytest.skip("Windows symlink privilege unavailable")
+            raise
+    try:
+        if location == "input":
+            assert module.main(args + ["--session-root", "alias/leaf"]) == 2
+        else:
+            assert module.main(args + ["--execute"]) == 2
+            with pytest.raises(module.SyncError, match="link/junction"):
+                module.execute_job(job, output)
+            assert not list(sink.iterdir())
+            assert not list(output.glob("*.csv"))
+            sink.rmdir()
+            with pytest.raises(module.SyncError, match="link/junction"):
+                module.execute_job(job, output)
+            assert not sink.exists()
+    finally:
+        if kind == "junction":
+            alias.rmdir()
+        else:
+            alias.unlink()
+
+
+@pytest.mark.parametrize("mode", [[], ["--execute"]])
+def test_requested_scope(discovery, mode, monkeypatch, capsys):
+    _, session, output, args = discovery
+    calls = []
+
+    def candidate(job, *args, **kwargs):
+        calls.append(job.game)
+        return output, {"status": "CANDIDATE_FOR_MANUAL_QC", "offset_seconds": 0}
+
+    monkeypatch.setattr(module, "execute_job", candidate)
+    args += mode
+    for missing in ("999997", "999998"):
+        assert module.main(args + ["--participant", missing]) == 2
+        assert missing in json.loads(capsys.readouterr().out)["issues"][0]
+    (session / "mother2.mp4").touch()
+    assert module.main(args) == 2
+    assert "game 2" in json.loads(capsys.readouterr().out)["issues"][0]
+    assert module.main(args + ["--game", "1"]) == 0
+    assert not json.loads(capsys.readouterr().out)["issues"]
+    for game in ("2", "3"):
+        assert module.main(args + ["--game", game]) == 2
+    (session / "transfer.partial").touch()
+    assert module.main(args + ["--game", "1"]) == 2
+    assert calls == ([1] * 4 if mode else [])
+
+
 def write_wav(path, signal, rate=16000):
     with wave.open(str(path), 'wb') as w:
         w.setnchannels(1)
