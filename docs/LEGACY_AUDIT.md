@@ -1,7 +1,7 @@
 # Audit of the legacy Bash scripts
 
 Scope: `sync_research_project.sh` (batch) and `sync_videos.sh` (two files). Both are kept
-unchanged (apart from a LEGACY comment banner) for historical reference.
+for historical reference. The batch counter correction is documented below.
 Every finding below is reproduced by `tests/test_legacy_audit.py`, which extracts the **actual**
 Python heredocs from the scripts and runs them on synthetic audio with known offsets.
 
@@ -27,7 +27,13 @@ Other algorithmic weaknesses (not sign bugs): the numpy path runs one FFT over t
 (RAM grows with recording length), has no confidence measure (`argmax` is always "a result"), and
 `sync_videos.sh` searches only the first 60 s with a pure-Python O(lags x window) loop.
 
-## Finding 2 - `set -e` and `((COUNTER++))`
+## Finding 2 - `set -e` and `((COUNTER++))` (fixed)
+
+The batch script now uses arithmetic assignments for all three counters and retains `set -e`.
+Synthetic batch tests exercise each outcome first, verify totals and cleanup, and check that
+command failures still stop the script. Media commands and notifications are mocked.
+
+### Original behavior
 
 `sync_research_project.sh` has `set -e` and increments `PROCESSED`, `SKIPPED` and `FAILED` (all initialised to `0`) with `((X++))`.
 In Bash the *post*-increment expression evaluates to the **old** value; an arithmetic command

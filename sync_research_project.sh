@@ -4,7 +4,6 @@
 #  Do NOT use this script on the NAS / Synology Drive production workflow.
 #  The production implementation is pipeline_rg2019.py (see README.md).
 #  Known problems (verified by tests/test_legacy_audit.py, see docs/LEGACY_AUDIT.md):
-#   - `set -e` + `((COUNTER++))` aborts the whole batch at the first participant.
 #   - pure-Python fallback (used only if numpy is missing) returns wrong offsets.
 #   - writes .sync_done / outputs INSIDE the participant folder (would pollute 01_RAW).
 #   - picks the first matching file silently; no validation, no confidence check.
@@ -86,7 +85,7 @@ for PART_DIR in "$PROJECT_DIR"/*/; do
     # Skip if already synced
     if [[ -f "$PART_DIR/$SYNCED_MARKER" ]]; then
         log "⏭️  $PART_ID — already synced, skipping."
-        ((SKIPPED++))
+        SKIPPED=$((SKIPPED + 1))
         continue
     fi
 
@@ -99,7 +98,7 @@ for PART_DIR in "$PROJECT_DIR"/*/; do
     if [[ -z "$MOM_FILE" || -z "$CHILD_FILE" ]]; then
         log "⚠️  $PART_ID — could not find both mom/child videos. Skipping."
         echo "$PART_ID,,,missing_files,$(date '+%Y-%m-%d %H:%M:%S')," >> "$REPORT_FILE"
-        ((FAILED++))
+        FAILED=$((FAILED + 1))
         continue
     fi
 
@@ -233,7 +232,7 @@ PYEOF
     echo "$PART_ID,$(basename "$MOM_FILE"),$(basename "$CHILD_FILE"),$OFFSET,success,$(date '+%Y-%m-%d %H:%M:%S'),$OUT_DIR" >> "$REPORT_FILE"
 
     NEWLY_DONE+=("$PART_ID")
-    ((PROCESSED++))
+    PROCESSED=$((PROCESSED + 1))
     rm -rf "$TMP"
     log "   ✅ $PART_ID done."
 done
