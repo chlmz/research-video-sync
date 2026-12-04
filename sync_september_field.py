@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import uuid
@@ -75,7 +76,20 @@ def safe_session(value: str) -> str:
 
 
 def linked(path: Path) -> bool:
-    return path.is_symlink() or bool(getattr(path, "is_junction", lambda: False)())
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    # Junctions also need detection on Python versions without Path.is_junction.
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def reject_links(path: Path) -> None:
+    path = path.absolute()
+    for component in (*reversed(path.parents), path):
+        if linked(component):
+            raise SyncError(f"link/junction in path: {component}")
 
 
 def role_game(path: Path, session_dir: Path) -> tuple[str | None, int | None, str | None]:
@@ -119,23 +133,24 @@ def matching_context(mom: Path, child: Path, participant_dir: Path, game: int) -
     return storage[:shared] == child_storage[:shared]
 
 
-def find_jobs(root: Path, participant: str, session: str) -> tuple[list[Job], list[str]]:
+def find_jobs(root: Path, participant: str, session: str,
+              selected_game: int | None = None) -> tuple[list[Job], list[str]]:
     """Scan only explicitly bounded participant/session, recursively, without writes."""
     if not re.fullmatch(r"\d{6}", participant):
         raise SyncError("participant must be a six-digit string")
     session = safe_session(session)
     participant_dir = root / participant
     session_dir = participant_dir / session
+    reject_links(session_dir)
     if not participant_dir.is_dir() or not session_dir.is_dir():
         raise SyncError("participant/session directory missing")
-    if linked(participant_dir) or linked(session_dir):
-        raise SyncError("participant/session is a link/junction")
     checked = session_dir.resolve(strict=True)
     if not checked.is_relative_to(participant_dir.resolve(strict=True)):
         raise SyncError("session directory escapes participant tree")
     groups: dict[int | None, dict[str, list[Path]]] = {}
     issues: list[str] = []
-    for walk_root, dirs, files in os.walk(session_dir, followlinks=False):
+    for walk_root, dirs, files in os.walk(session_dir, followlinks=False,
+                                         onerror=lambda error: issues.append(str(error))):
         here = Path(walk_root)
         if linked(here) or not here.resolve(strict=True).is_relative_to(checked):
             issues.append(f"linked/escaped directory excluded: {here.relative_to(session_dir)}")
@@ -177,6 +192,12 @@ def find_jobs(root: Path, participant: str, session: str) -> tuple[list[Job], li
     else:
         inferred = False
     jobs: list[Job] = []
+    if selected_game is not None:
+        if selected_game not in groups:
+            return [], [f"requested game {selected_game} missing"]
+        groups = {selected_game: groups[selected_game]}
+    if not groups:
+        return [], ["no video pair in reviewed session"]
     for game in sorted(groups):
         pair = groups[game]
         if len(pair["mom"]) != 1 or len(pair["child"]) != 1:
@@ -372,9 +393,11 @@ def execute_job(job: Job, output_root: Path, *, ffmpeg="ffmpeg", ffprobe="ffprob
     if job.mom.samefile(job.child):
         raise SyncError("identical explicit pair")
     outside_input(output_root, [job.mom, job.child])
+    reject_links(final)
     if final.exists():
         raise SyncError(f"candidate output already exists; will not overwrite: {final}")
     final.parent.mkdir(parents=True, exist_ok=True)
+    reject_links(final)
     attempt = final.with_name(f".{final.name}.work-{uuid.uuid4().hex[:8]}")
     attempt.mkdir()
     work = attempt / "scratch"
@@ -422,9 +445,13 @@ def execute_job(job: Job, output_root: Path, *, ffmpeg="ffmpeg", ffprobe="ffprob
                   review_policy=dict(max_offset_seconds=max_offset_seconds, **vars(review_policy)),
                   status="NEEDS_REVIEW" if reasons else "CANDIDATE_FOR_MANUAL_QC", qc_status="NotApproved",
                   warning="Unqualified September full-audio correlation maximum; NOT scientifically validated")
-    (attempt / "sync_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    reject_links(work)
+    with (attempt / "sync_report.json").open("x", encoding="utf-8") as stream:
+        json.dump(report, stream, indent=2)
     # Never promote temporary source media or audio to a candidate-output directory.
     shutil.rmtree(work)
+    reject_links(final)
+    reject_links(attempt)
     if final.exists():
         raise SyncError("output destination appeared concurrently; source/attempt preserved")
     attempt.rename(final)
@@ -434,6 +461,7 @@ def execute_job(job: Job, output_root: Path, *, ffmpeg="ffmpeg", ffprobe="ffprob
 def outside_input(output: Path, sources: list[Path], source_tree: Path | None = None) -> None:
     if str(output).startswith(("\\\\", "//")):
         raise SyncError("output root must be local; network/UNC publication is disabled")
+    reject_links(output)
     resolved_output = output.resolve()
     if str(resolved_output).startswith(("\\\\", "//")):
         raise SyncError("resolved output root must not be a network/UNC path")
@@ -441,6 +469,7 @@ def outside_input(output: Path, sources: list[Path], source_tree: Path | None = 
                                     or source_tree.resolve(strict=True).is_relative_to(resolved_output)):
         raise SyncError("output root must be outside the entire source tree")
     for p in sources:
+        reject_links(p)
         source = p.resolve(strict=True)
         if source == resolved_output or resolved_output.is_relative_to(source) or source.is_relative_to(resolved_output):
             raise SyncError("output root must not overlap source paths")
@@ -455,8 +484,8 @@ def plan(args) -> tuple[list[Job], list[str]]:
             raise SyncError("explicit pair needs one --participant, one --session-root and --game")
         if not re.fullmatch(r"\d{6}", args.participant[0]):
             raise SyncError("participant must be a six-digit string")
-        if linked(args.mom) or linked(args.child):
-            raise SyncError("linked explicit pair")
+        reject_links(args.mom)
+        reject_links(args.child)
         mom, child = args.mom.resolve(strict=True), args.child.resolve(strict=True)
         if mom.samefile(child) or not mom.is_file() or not child.is_file():
             raise SyncError("invalid or identical explicit pair")
@@ -471,6 +500,7 @@ def plan(args) -> tuple[list[Job], list[str]]:
         source_root = Path(cfg["followup_root"]) / cfg.get("inbox", "00_INBOX")
     else:
         raise SyncError("supply --config (with followup_root) or --source-root pointing at 00_INBOX")
+    reject_links(source_root)
     source_root = source_root.resolve(strict=True)
     if not source_root.is_dir():
         raise SyncError("source-root is not a directory")
@@ -486,14 +516,22 @@ def plan(args) -> tuple[list[Job], list[str]]:
         raise SyncError("no reviewed sessions defined; pass --participant + --session-root")
     jobs = []
     for participant in participants:
-        for session in sessions.get(participant, []):
-            new, warning = find_jobs(source_root, participant, session)
+        reviewed = sessions.get(participant, [])
+        if not isinstance(reviewed, list) or not all(isinstance(s, str) for s in reviewed):
+            issues.append(f"{participant}: invalid reviewed session list")
+            continue
+        if args.participant and not reviewed:
+            issues.append(f"{participant}: no reviewed sessions configured")
+        for session in reviewed:
+            try:
+                new, warning = find_jobs(source_root, participant, session, args.game)
+            except (OSError, SyncError) as error:
+                issues.append(f"{participant} / {session}: {error}")
+                continue
             jobs.extend(new)
             issues.extend(f"{participant} / {session}: {x}" for x in warning)
     if not jobs:
         issues.append("No unambiguous mother/child pair in configured sessions")
-    if args.game is not None:
-        jobs = [j for j in jobs if j.game == args.game]
     return jobs, issues
 
 
@@ -529,11 +567,14 @@ def main(argv: list[str] | None = None) -> int:
                        Path(cfg["followup_root"]) / cfg.get("inbox", "00_INBOX")
                        if cfg.get("followup_root") else None)
         outside_input(args.output_root, [j.mom for j in jobs] + [j.child for j in jobs], source_tree)
+        for job in jobs:
+            reject_links(target_folder(args.output_root, job))
+        discovery_ok = bool(jobs) and not issues
         if not args.execute:
             print(json.dumps(dict(mode="PLAN_ONLY", jobs=[dict(participant=j.participant, session=j.session,
                 game=j.game, mom=str(j.mom), child=str(j.child), output=str(target_folder(args.output_root,j)))
                 for j in jobs], issues=issues), indent=2))
-            return 0 if jobs else 2
+            return 0 if discovery_ok else 2
         if not jobs:
             raise SyncError("no unambiguous pair can be processed. " + " | ".join(issues))
         # Diagnostic tool: each job is independent, one failed game cannot silently be a success.
@@ -550,7 +591,9 @@ def main(argv: list[str] | None = None) -> int:
             except (OSError, ValueError, SyncError, MemoryError) as exc:
                 results.append(dict(participant=job.participant, session=job.session, game=job.game,
                                     status="FAILED", detail=str(exc)))
+        outside_input(args.output_root, [], source_tree)
         args.output_root.mkdir(parents=True, exist_ok=True)
+        reject_links(args.output_root)
         summary = args.output_root / ("sync_report_" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
                                       + "_" + uuid.uuid4().hex[:6] + ".csv")
         with summary.open("x", newline="", encoding="utf-8") as f:
@@ -559,7 +602,7 @@ def main(argv: list[str] | None = None) -> int:
             writer.writerows(results)
         print(json.dumps(dict(mode="LOCAL_DIAGNOSTIC_ONLY", qc_status="NotApproved",
                               results=results, issues=issues, report=str(summary)), indent=2))
-        return 0 if results and all(x["status"] == "CANDIDATE_FOR_MANUAL_QC" for x in results) else 2
+        return 0 if discovery_ok and all(x["status"] == "CANDIDATE_FOR_MANUAL_QC" for x in results) else 2
     except (OSError, TypeError, ValueError, SyncError) as exc:
         print("BLOCKED: " + str(exc), file=sys.stderr)
         return 2
