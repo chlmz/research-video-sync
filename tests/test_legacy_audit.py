@@ -11,6 +11,7 @@ trimmed, by |s_c - s_m|, so both files begin at the same real-world event.
 """
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -112,7 +113,58 @@ def test_legacy_bash_set_e_post_increment_from_zero_aborts():
     assert "REACHED 2" in ok.stdout          # from the second increment on it is harmless
 
 
-def test_legacy_scripts_use_the_risky_counter_pattern():
-    text = (ROOT / "sync_research_project.sh").read_text()
-    assert "set -e" in text
-    assert all(f"(({c}++))" in text for c in ("PROCESSED", "SKIPPED", "FAILED"))
+@pytest.fixture
+def legacy_batch(tmp_path):
+    if os.name != "posix" or shutil.which("bash") is None:
+        pytest.skip("requires POSIX Bash")
+    project = tmp_path / "synthetic"
+    project.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    # Run the actual batch loop without installing packages, encoding media or opening dialogs.
+    stubs = tmp_path / "commands.sh"
+    stubs.write_text("""
+python3() { echo 0; }
+ffmpeg() { return "$MEDIA_STATUS"; }
+osascript() { :; }
+""")
+
+    def run(outcomes, media_status=0):
+        for index, outcome in enumerate(outcomes):
+            folder = project / f"{index}_{outcome}"
+            folder.mkdir()
+            if outcome == "skip":
+                (folder / ".sync_done").touch()
+            elif outcome == "process":
+                for role in ("mom", "child"):
+                    (folder / f"synthetic_{role}.mp4").touch()
+        env = dict(os.environ, BASH_ENV=str(stubs), TMPDIR=str(scratch),
+                   MEDIA_STATUS=str(media_status))
+        return subprocess.run(["bash", str(ROOT / "sync_research_project.sh"), str(project)],
+                              env=env, capture_output=True, text=True, timeout=30)
+
+    return project, scratch, run
+
+
+@pytest.mark.parametrize("first", ["skip", "missing", "process"])
+def test_legacy_batch_continues_from_zero(legacy_batch, first):
+    project, scratch, run = legacy_batch
+    outcomes = [first, "skip", "missing", "process"]
+    result = run(outcomes)
+    assert result.returncode == 0, result.stdout + result.stderr
+    for label, outcome in [("Newly synced", "process"), ("Skipped", "skip"),
+                           ("Failed/missing", "missing")]:
+        assert re.search(rf"{label}:\s+{outcomes.count(outcome)}\b", result.stdout)
+    report = (project / "sync_report.csv").read_text()
+    assert report.count(",success,") == outcomes.count("process")
+    assert report.count(",missing_files,") == outcomes.count("missing")
+    assert (project / "3_process" / ".sync_done").is_file()
+    assert not list(scratch.iterdir())
+
+
+def test_legacy_batch_stops_on_media_error(legacy_batch):
+    project, _, run = legacy_batch
+    result = run(["process", "missing"], media_status=7)
+    assert result.returncode == 7
+    assert not (project / "0_process" / ".sync_done").exists()
+    assert "1_missing" not in result.stdout

@@ -5,8 +5,8 @@ study, designed for a **Synology-Drive-synchronised project folder** on a privat
 
 > **Production = `pipeline_rg2019.py` (v2, Python).**
 > `sync_research_project.sh` and `sync_videos.sh` are **LEGACY**, kept only for history. Do **not** use them
-> on the NAS workflow: they write markers inside participant folders, trim the wrong camera
-> (`sync_videos.sh`), and abort after the first participant (`set -e`). See [docs/LEGACY_AUDIT.md](docs/LEGACY_AUDIT.md).
+> on the NAS workflow. The batch script writes markers inside participant folders and
+> `sync_videos.sh` trims the wrong camera. See [docs/LEGACY_AUDIT.md](docs/LEGACY_AUDIT.md).
 > The two HTML guides describe that legacy workflow.
 
 ## 1. Architecture
